@@ -2,10 +2,9 @@
 #
 # 2026-10-10 起单平台出包（MARKET-PLATFORM-ADAPT-DESIGN §6.2 拆包，R2 禁
 # 多合一）：安卓包 id=mediaProxy（bin/ 只含 ELF），win 包 id=mediaProxy-win
-# （bin/ 只含 PE，独立版本线 1.0.0 起）——一个条目一个平台，包内不含对方
+#（bin/ 只含 PE，独立版本线 1.0.0 起）——一个条目一个平台，包内不含对方
 # 平台死重。市场条目 id 必须逐字等于包内 plugin.json 的 name。
-# android 二进制自 1.1.1 起未变动——重编会因 ldflags 构建时间产生
-# 无意义 diff，升级时用 --android 传入既有包原样搬运。
+# 仅在市场元数据变更时复用上一版二进制；引擎变更时传入新构建。
 #
 # 用法：
 #   go 构建 win：CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build \
@@ -50,13 +49,13 @@ def plugin_json(ver: str, name: str, platform_key: str, binary: str) -> str:
         'name': name,
         'version': ver,
         'title': 'Go 媒体代理服务',
-        'desc': 'Go 媒体代理服务（leader-follower 流式分段引擎，秒级起播，支持 Range/拖动）',
+        'desc': 'Go 媒体代理服务，支持 HTTP Range 与流式分段',
         'author': 'hjdhnx',
         'runtime': 'binary',
         'params': '-port 5575',
         'env': {},
         'binaries': {platform_key: binary},
-        'homepage': 'https://github.com/hjdhnx/drpy-node',
+        'homepage': 'https://github.com/hjdhnx/drpy-plugin/tree/main/mediaProxy',
         '_source': 'drpy-plugin-dist',
         'installMode': 'import',
         'portField': '-port',

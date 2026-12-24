@@ -44,7 +44,7 @@ var authKey string
 var enableContentTypeGuess bool
 
 const (
-	AppVersion = "V1.1.0 20260831"
+	AppVersion = "V1.1.1 20261224"
 
 	// pieceSize 有序队列的数据块大小，也是内存池的基本单元
 	pieceSize = int64(128 * 1024)
@@ -70,11 +70,12 @@ var (
 
 // 预编译正则，避免每个请求重复编译
 var (
-	rangeRegex    = regexp.MustCompile(`bytes= *([0-9]+) *- *([0-9]*)`)
-	suffixRegex   = regexp.MustCompile(`bytes= *-([0-9]+)`)
-	totalRegex    = regexp.MustCompile(`.*/([0-9]+)`)
-	rgRangeRegex  = regexp.MustCompile(`[0-9]+-([0-9]+)`)
-	filenameRegex = regexp.MustCompile(`^.*filename="([^"]+)".*$`)
+	rangeRegex        = regexp.MustCompile(`^bytes= *([0-9]+) *- *([0-9]*)$`)
+	suffixRegex       = regexp.MustCompile(`^bytes= *-([0-9]+)$`)
+	contentRangeRegex = regexp.MustCompile(`^bytes ([0-9]+)-([0-9]+)/([0-9]+|\*)$`)
+	totalRegex        = regexp.MustCompile(`.*/([0-9]+)`)
+	rgRangeRegex      = regexp.MustCompile(`[0-9]+-([0-9]+)`)
+	filenameRegex     = regexp.MustCompile(`^.*filename="([^"]+)".*$`)
 )
 
 // pieceBufPool 数据块内存池，多路播放时显著降低 GC 压力
@@ -150,17 +151,32 @@ func resolveRange(rr rangeReq, total int64) (start, end int64, ok bool) {
 // ---------------------------------------------------------------------------
 
 type originInfo struct {
-	hdr    http.Header
-	total  int64
-	ranges bool
+	hdr       http.Header
+	total     int64
+	rawTotal  int64
+	ranges    bool
+	validator string // 强 ETag 或 Last-Modified；空值表示不能安全拼接响应
 }
 
-func copyHeader(h http.Header) http.Header {
-	out := make(http.Header, len(h))
-	for k, v := range h {
-		out[k] = append([]string(nil), v...)
+func originValidator(h http.Header) string {
+	if etag := strings.TrimSpace(h.Get("ETag")); len(etag) >= 2 && etag[0] == '"' && etag[len(etag)-1] == '"' && !strings.ContainsRune(etag[1:len(etag)-1], '"') {
+		return etag
 	}
-	return out
+	modified, lmErr := http.ParseTime(h.Get("Last-Modified"))
+	date, dateErr := http.ParseTime(h.Get("Date"))
+	// RFC 9110: 缓存看到 Date 比 Last-Modified 晚至少 60 秒，才可将日期用作强验证器。
+	if lmErr == nil && dateErr == nil && date.Sub(modified) >= time.Minute {
+		return modified.UTC().Format(http.TimeFormat)
+	}
+	return ""
+}
+
+func originCacheKey(url string, headers http.Header) string {
+	var b strings.Builder
+	b.WriteString(url)
+	b.WriteByte(0)
+	_ = headers.Write(&b)
+	return b.String()
 }
 
 // normalizeOrigin 从源站响应头提取总大小、Range 支持情况，并做兼容性修正。
@@ -175,6 +191,7 @@ func normalizeOrigin(hdr http.Header, url string) *originInfo {
 		total, _ = strconv.ParseInt(hdr.Get("Content-Length"), 10, 64)
 	}
 
+	rawTotal := total
 	// 检查是否受限于网盘试看(如迅雷 rg=0-82432800)参数
 	if total > 0 {
 		if parsed, err := handleUrl.Parse(url); err == nil {
@@ -213,11 +230,18 @@ func normalizeOrigin(hdr http.Header, url string) *originInfo {
 		hdr.Set("Content-Length", strconv.FormatInt(total, 10))
 	}
 	ranges := cr != "" || hdr.Get("Accept-Ranges") != ""
-	return &originInfo{hdr: hdr, total: total, ranges: ranges}
+	return &originInfo{hdr: hdr, total: total, rawTotal: rawTotal, ranges: ranges, validator: originValidator(hdr)}
 }
 
-func getCachedOrigin(url string) *originInfo {
-	if v, found := mediaCache.Get(url + "#Origin"); found {
+func cacheOrigin(key string, info *originInfo) {
+	if info.total > 0 && !strings.Contains(strings.ToLower(info.hdr.Get("Cache-Control")), "no-store") &&
+		!strings.Contains(info.hdr.Get("Vary"), "*") && info.hdr.Get("Set-Cookie") == "" {
+		mediaCache.Set(key, info, cacheTTL)
+	}
+}
+
+func getCachedOrigin(key string) *originInfo {
+	if v, found := mediaCache.Get(key); found {
 		if info, ok := v.(*originInfo); ok {
 			return info
 		}
@@ -227,27 +251,41 @@ func getCachedOrigin(url string) *originInfo {
 
 // probeAndCache 仅用于 HEAD 请求与冷缓存的后缀 Range：发一个小 Range 请求拿响应头。
 // 常规 GET 的冷启动由引擎 leader 直接承担，不再有独立的探测请求。
-func probeAndCache(url string, headers http.Header, jar *cookiejar.Jar) (*originInfo, error) {
-	resp, err := base.NewRestyClient().
-		SetTimeout(30*time.Second).
-		SetRetryCount(2).
-		SetCookieJar(jar).
-		R().
-		SetDoNotParseResponse(true).
-		SetHeaderMultiValues(headers).
-		SetHeader("Range", probeRange).
-		Get(url)
+func probeAndCache(ctx context.Context, url, key string, headers http.Header, jar *cookiejar.Jar) (*originInfo, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.RawBody().Close()
-	if resp.StatusCode() < 200 || resp.StatusCode() >= 400 {
-		return nil, fmt.Errorf("%s", resp.Status())
+	req.Header = headers.Clone()
+	req.Header.Set("Range", probeRange)
+	client := *base.StreamClient
+	client.Jar = jar
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
 	}
-	info := normalizeOrigin(copyHeader(resp.Header()), url)
-	if info.total > 0 {
-		mediaCache.Set(url+"#Origin", info, cacheTTL)
+	defer resp.Body.Close()
+	if !identityEncoded(resp.Header) {
+		return nil, errors.New("源站未返回 identity 编码")
 	}
+	info := normalizeOrigin(resp.Header.Clone(), url)
+	switch resp.StatusCode {
+	case http.StatusPartialContent:
+		start, _, total, ok := parseContentRange(resp)
+		if !ok || start != 0 || total == 0 {
+			return nil, errors.New("源站探测未返回有效总长度")
+		}
+	case http.StatusOK:
+		info.ranges = false
+		if resp.ContentLength < 0 {
+			info.total = -1
+		}
+	default:
+		return nil, fmt.Errorf("%s", resp.Status)
+	}
+	cacheOrigin(key, info)
 	return info, nil
 }
 
@@ -256,14 +294,21 @@ func probeAndCache(url string, headers http.Header, jar *cookiejar.Jar) (*origin
 // ---------------------------------------------------------------------------
 
 var (
-	errRangeNotSatisfiable = errors.New("range not satisfiable") // 源站 416：按平滑 EOF 处理
-	errRangeIgnored        = errors.New("server ignored range")  // 源站对 start>0 返回 200：无法多线程
+	errRangeNotSatisfiable   = errors.New("range not satisfiable")
+	errRepresentationChanged = errors.New("origin representation changed")
 )
 
 type segment struct {
-	start, end int64 // 闭区间
-	pieces     chan []byte
-	err        error // 所有者协程在 close(pieces) 之前写入
+	start, end int64
+	next       int64 // 已入队字节的下一偏移
+	pieces     chan queuedPiece
+	head       chan struct{} // 被提升为当前队首时关闭
+	err        error         // 所有者协程在 close(pieces) 之前写入
+}
+
+type queuedPiece struct {
+	data  []byte
+	token bool
 }
 
 type fatalError struct{ code int }
@@ -289,250 +334,151 @@ type engine struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	url     string
-	headers http.Header // 已清洗的转发请求头（不含 Range）
-	jar     *cookiejar.Jar
-	client  *http.Client
+	url, finalURL string
+	headers       http.Header // 已清洗的转发请求头（不含 Range）
+	client        *http.Client
+	total         int64 // 原始 Content-Range 总长
+	validator     string
 
-	end       int64 // 服务区间的最后一个字节（闭区间）
-	nextStart int64 // 下一个待认领偏移
-	segSize   int64
-	piece     int64
+	end, nextStart, segSize int64
+	tokens                  chan struct{} // 队首由自身有界通道限流，不占预读令牌
 
-	tokens chan struct{} // 预读窗口令牌：限制已下载但未消费的数据量
-
-	mu        sync.Mutex
-	cond      *sync.Cond
-	segs      []*segment
-	running   bool
-	firstResp *http.Response // 冷启动时 leader 已打开的响应
-	wg        sync.WaitGroup
+	mu     sync.Mutex
+	cond   *sync.Cond
+	segs   []*segment
+	failed bool // 不再领取后段；仍交付失败之前的连续数据
+	wg     sync.WaitGroup
 }
 
-func newEngine(parent context.Context, url string, headers http.Header, jar *cookiejar.Jar, rangeStart, rangeEnd, segSize int64, windowBytes int64) *engine {
-	ctx, cancel := context.WithCancel(parent)
-	piece := segSize
-	if piece > pieceSize {
-		piece = pieceSize
-	}
-	windowTokens := int(windowBytes / piece)
-	if windowTokens < 16 {
-		windowTokens = 16
-	}
+func newEngine(ctx context.Context, cancel context.CancelFunc, url string, headers http.Header, client *http.Client, info *originInfo, first *http.Response, start, end, segSize, windowBytes int64) *engine {
 	e := &engine{
-		ctx:       ctx,
-		cancel:    cancel,
-		url:       url,
-		headers:   headers,
-		jar:       jar,
-		client:    base.StreamClient,
-		end:       rangeEnd,
-		nextStart: rangeStart,
-		segSize:   segSize,
-		piece:     piece,
-		tokens:    make(chan struct{}, windowTokens),
+		ctx: ctx, cancel: cancel,
+		url: url, finalURL: first.Request.URL.String(), headers: headers, client: client,
+		total: info.rawTotal, validator: info.validator,
+		end: end, nextStart: start, segSize: segSize,
+		tokens: make(chan struct{}, max(1, int(windowBytes/pieceSize))),
 	}
 	e.cond = sync.NewCond(&e.mu)
 	return e
 }
 
-func (e *engine) newSegment(start int64) *segment {
-	end := start + e.segSize - 1
-	if end > e.end {
-		end = e.end
-	}
-	return &segment{start: start, end: end, pieces: make(chan []byte, 2)}
-}
-
-// seed 注册首段（按序队列的头部），必须在 start 之前调用
-func (e *engine) seed(seg *segment, firstResp *http.Response) {
+func (e *engine) claim(maxEnd int64) *segment {
 	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.failed || e.nextStart > e.end {
+		return nil
+	}
+	start := e.nextStart
+	end := start + min(e.segSize-1, e.end-start, maxEnd-start)
+	seg := &segment{start: start, end: end, next: start, pieces: make(chan queuedPiece, 2), head: make(chan struct{})}
+	e.nextStart = end + 1
 	e.segs = append(e.segs, seg)
-	e.nextStart = seg.end + 1
-	e.firstResp = firstResp
-	e.running = true
-	e.mu.Unlock()
-	e.cond.Broadcast()
+	e.cond.Signal()
+	return seg
 }
 
-func (e *engine) start(threads int) {
-	e.wg.Add(1)
-	go e.runLeader(e.segs[0], e.firstResp)
+func (e *engine) start(threads int, firstResp *http.Response, firstEnd int64) {
+	leader := e.claim(firstEnd)
+	e.wg.Add(threads)
+	go func() {
+		defer e.wg.Done()
+		e.downloadSegment(leader, firstResp)
+		if threads == 1 {
+			e.runFollowers()
+		}
+	}()
 	for i := 1; i < threads; i++ {
-		e.wg.Add(1)
-		go e.worker()
+		go func() {
+			defer e.wg.Done()
+			e.runFollowers()
+		}()
+	}
+}
+
+func (e *engine) runFollowers() {
+	for e.ctx.Err() == nil {
+		seg := e.claim(e.end)
+		if seg == nil {
+			return
+		}
+		e.downloadSegment(seg, nil)
 	}
 }
 
 func (e *engine) stop() {
-	e.mu.Lock()
-	if !e.running {
-		e.mu.Unlock()
-		return
-	}
-	e.running = false
-	e.mu.Unlock()
-	e.cond.Broadcast()
 	e.cancel()
-}
-
-// claim 顺序认领下一个分段；队列取空或已停止时返回 nil
-func (e *engine) claim() *segment {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if !e.running || e.nextStart > e.end {
-		return nil
+	e.wg.Wait()
+	for _, seg := range e.segs {
+		for p := range seg.pieces {
+			pieceBufPool.Put(p.data[:0])
+		}
 	}
-	seg := e.newSegment(e.nextStart)
-	e.nextStart = seg.end + 1
-	e.segs = append(e.segs, seg)
-	e.cond.Broadcast()
-	return seg
 }
 
-// pumpTo 按序消费所有分段并写入 emitter（播放器消费速度通过 io.Pipe 与窗口令牌双重背压）
-func (e *engine) pumpTo(emitter *base.Emitter) {
-	defer func() {
-		e.stop()
-		emitter.Close()
-	}()
-	startTime := time.Now()
-	first := true
+// pumpTo 从请求协程按序写下游。窗口中后段积压不阻塞队首，断流不跳过缺口。
+func (e *engine) pumpTo(w *firstFlushWriter) {
+	wake := context.AfterFunc(e.ctx, func() {
+		e.mu.Lock()
+		e.cond.Broadcast()
+		e.mu.Unlock()
+	})
+	defer wake()
 	for {
 		e.mu.Lock()
-		for len(e.segs) == 0 && e.running {
+		for len(e.segs) == 0 && e.nextStart <= e.end && !e.failed && e.ctx.Err() == nil {
 			e.cond.Wait()
 		}
-		if !e.running || len(e.segs) == 0 {
+		if len(e.segs) == 0 || e.ctx.Err() != nil {
 			e.mu.Unlock()
 			return
 		}
 		seg := e.segs[0]
+		close(seg.head)
 		e.mu.Unlock()
 
-		for b := range seg.pieces {
-			if first {
-				first = false
-				logrus.Debugf("首字节耗时: %s", time.Since(startTime))
+		for p := range seg.pieces {
+			_, err := w.Write(p.data)
+			pieceBufPool.Put(p.data[:0])
+			if p.token {
+				<-e.tokens
 			}
-			if _, err := emitter.Write(b); err != nil {
-				logrus.Debugf("播放器侧写入失败，终止下载: %v", err)
-				e.stop()
+			if err != nil {
 				return
 			}
-			if cap(b) == int(pieceSize) {
-				pieceBufPool.Put(b[:0])
-			}
-			<-e.tokens
 		}
 		if seg.err != nil {
-			logrus.Errorf("分段 %d-%d 最终失败，终止本路播放: %v", seg.start, seg.end, seg.err)
-			e.stop()
+			if e.ctx.Err() == nil && !errors.Is(seg.err, errRangeNotSatisfiable) {
+				logrus.Debugf("分段 %d-%d 终止: %v", seg.start, seg.end, seg.err)
+			}
 			return
 		}
 		e.mu.Lock()
+		e.segs[0] = nil
 		e.segs = e.segs[1:]
-		done := len(e.segs) == 0 && e.nextStart > e.end
 		e.mu.Unlock()
-		if done {
-			logrus.Debugf("播放流完成，总耗时 %s", time.Since(startTime))
-			e.stop()
-			return
-		}
 	}
 }
 
-func (e *engine) runLeader(seg *segment, firstResp *http.Response) {
-	defer e.wg.Done()
+func (e *engine) downloadSegment(seg *segment, firstResp *http.Response) {
 	defer close(seg.pieces)
-
-	var err error
-	if firstResp != nil {
-		err = e.consumeResp(seg, firstResp)
-	} else {
-		err = e.attemptSegment(seg)
-	}
-	for attempt := 1; err != nil && attempt < segMaxAttempts && e.ctx.Err() == nil; attempt++ {
-		if isTerminalSegErr(err) {
-			break
+	for attempt := 1; ; attempt++ {
+		var err error
+		if attempt == 1 && firstResp != nil {
+			err = e.streamBody(seg, firstResp.Body, true)
+		} else {
+			err = e.attemptSegment(seg)
 		}
-		logrus.Warnf("首段 %d-%d 第%d次尝试失败，准备重试: %v", seg.start, seg.end, attempt, err)
-		if !e.backoffSleep(attempt, errAfter(err)) {
-			break
-		}
-		err = e.attemptSegment(seg)
-	}
-	if err != nil && !errors.Is(err, errRangeNotSatisfiable) {
-		seg.err = err
-		if e.ctx.Err() == nil {
-			logrus.Errorf("首段 %d-%d 最终失败: %v", seg.start, seg.end, err)
-			e.stop()
-		}
-	}
-}
-
-func (e *engine) worker() {
-	defer e.wg.Done()
-	for {
-		seg := e.claim()
-		if seg == nil {
-			return
-		}
-		e.downloadSegment(seg)
-		if seg.err != nil {
-			if e.ctx.Err() != nil {
-				return
-			}
-			logrus.Errorf("分段 %d-%d 重试 %d 次后仍失败，终止本路播放: %v", seg.start, seg.end, segMaxAttempts, seg.err)
-			e.stop()
-			return
-		}
-		if e.ctx.Err() != nil {
-			return
-		}
-	}
-}
-
-func isTerminalSegErr(err error) bool {
-	if errors.Is(err, errRangeNotSatisfiable) || errors.Is(err, errRangeIgnored) {
-		return true
-	}
-	var fe *fatalError
-	return errors.As(err, &fe)
-}
-
-func (e *engine) downloadSegment(seg *segment) {
-	defer close(seg.pieces)
-	for attempt := 0; ; attempt++ {
-		if e.ctx.Err() != nil {
-			seg.err = e.ctx.Err()
-			return
-		}
-		err := e.attemptSegment(seg)
 		if err == nil {
-			return // 重试成功，不携带任何错误
-		}
-		if errors.Is(err, errRangeNotSatisfiable) {
-			// 416：源站认为已到文件尾，按平滑 EOF 处理，不视为失败
-			logrus.Debugf("分段 %d-%d 收到416，按EOF平滑结束", seg.start, seg.end)
 			return
 		}
-		if errors.Is(err, errRangeIgnored) {
+		var terminal *fatalError
+		if attempt == segMaxAttempts || e.validator == "" || errors.As(err, &terminal) || errors.Is(err, errRangeNotSatisfiable) ||
+			errors.Is(err, errRepresentationChanged) || !e.backoffSleep(attempt, errAfter(err)) {
 			seg.err = err
-			return
-		}
-		if attempt+1 >= segMaxAttempts {
-			seg.err = err
-			return
-		}
-		var fe *fatalError
-		if errors.As(err, &fe) {
-			seg.err = err
-			return
-		}
-		logrus.Warnf("分段 %d-%d 第%d次尝试失败: %v", seg.start, seg.end, attempt+1, err)
-		if !e.backoffSleep(attempt+1, errAfter(err)) {
-			seg.err = e.ctx.Err()
+			e.mu.Lock()
+			e.failed = true
+			e.cond.Signal()
+			e.mu.Unlock()
 			return
 		}
 	}
@@ -576,115 +522,106 @@ func (e *engine) attemptSegment(seg *segment) error {
 	if err != nil {
 		return err
 	}
-	h := e.headers.Clone()
-	h.Set("Range", fmt.Sprintf("bytes=%d-%d", seg.start, seg.end))
-	req.Header = h
+	req.Header = e.headers.Clone()
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", seg.next, seg.end))
+	req.Header.Set("If-Range", e.validator)
 	resp, err := e.client.Do(req)
 	if err != nil {
 		return err
 	}
-	return e.consumeResp(seg, resp)
-}
-
-// consumeResp 校验分段响应并流式消费 body
-func (e *engine) consumeResp(seg *segment, resp *http.Response) error {
-	body := resp.Body
+	defer resp.Body.Close()
 	switch {
-	case resp.StatusCode == 416:
-		body.Close()
+	case resp.StatusCode == http.StatusRequestedRangeNotSatisfiable:
 		return errRangeNotSatisfiable
-	case resp.StatusCode == 429 || resp.StatusCode == 503:
-		after := parseRetryAfter(resp.Header.Get("Retry-After"))
-		body.Close()
-		return &retryableStatus{code: resp.StatusCode, after: after}
-	case resp.StatusCode == 200 && seg.start > 0:
-		body.Close()
-		return errRangeIgnored
-	case resp.StatusCode >= 500:
-		body.Close()
-		return &retryableStatus{code: resp.StatusCode}
-	case resp.StatusCode != 206 && resp.StatusCode != 200:
-		body.Close()
+	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
+		return &retryableStatus{code: resp.StatusCode, after: parseRetryAfter(resp.Header.Get("Retry-After"))}
+	case resp.StatusCode == http.StatusOK:
+		return errRepresentationChanged
+	case resp.StatusCode != http.StatusPartialContent:
 		return &fatalError{code: resp.StatusCode}
 	}
-	// 严格校验 Content-Range 起始偏移，防止 CDN 返回错误分片导致播放器解码卡死
-	if resp.StatusCode == 206 {
-		if cr := resp.Header.Get("Content-Range"); cr != "" {
-			if !strings.HasPrefix(cr, fmt.Sprintf("bytes %d-", seg.start)) {
-				body.Close()
-				return fmt.Errorf("CDN返回的Range偏移量错误: %s", cr)
-			}
-		}
+	start, end, total, ok := parseContentRange(resp)
+	if !ok || total != e.total || resp.Request.URL.String() != e.finalURL || originValidator(resp.Header) != e.validator {
+		return errRepresentationChanged
 	}
-	return e.streamBody(seg, body)
+	if start != seg.next || end != seg.end {
+		return fmt.Errorf("源站返回的分段区间错误: %s", resp.Header.Get("Content-Range"))
+	}
+	return e.streamBody(seg, resp.Body, false)
 }
 
-// streamBody 边下边切：按 piece 大小切块入队（首字节无需等待整个分段下载完）
-func (e *engine) streamBody(seg *segment, body io.ReadCloser) error {
-	defer body.Close()
-	// 看门狗：读空闲超时或 ctx 取消时强关 body 解除阻塞
-	wd := time.AfterFunc(idleReadTimeout, func() { body.Close() })
-	defer wd.Stop()
-	stop := make(chan struct{})
-	defer close(stop)
-	go func() {
-		select {
-		case <-e.ctx.Done():
-			body.Close()
-		case <-stop:
+func parseContentRange(resp *http.Response) (start, end, total int64, ok bool) {
+	m := contentRangeRegex.FindStringSubmatch(resp.Header.Get("Content-Range"))
+	if m == nil || !identityEncoded(resp.Header) {
+		return 0, 0, 0, false
+	}
+	start, errStart := strconv.ParseInt(m[1], 10, 64)
+	end, errEnd := strconv.ParseInt(m[2], 10, 64)
+	if m[3] != "*" {
+		total, _ = strconv.ParseInt(m[3], 10, 64)
+		if total <= end {
+			return 0, 0, 0, false
 		}
-		wd.Stop()
-	}()
+	}
+	ok = errStart == nil && errEnd == nil && start <= end && end < int64(^uint64(0)>>1) &&
+		(resp.ContentLength < 0 || resp.ContentLength == end-start+1)
+	return
+}
 
-	expected := seg.end - seg.start + 1
-	var sent int64
-	buf := pieceBufPool.Get().([]byte)[:e.piece]
+func identityEncoded(h http.Header) bool {
+	return h.Get("Content-Encoding") == "" || strings.EqualFold(h.Get("Content-Encoding"), "identity")
+}
+
+// streamBody 首个非空 Read 即入队，其余合并为原来的 128KB 块；仅对实际 Read 启动看门狗。
+func (e *engine) streamBody(seg *segment, body io.ReadCloser, first bool) error {
+	defer body.Close()
+	buf := pieceBufPool.Get().([]byte)[:pieceSize]
+	defer func() { pieceBufPool.Put(buf[:0]) }()
 	filled := 0
 	for {
-		wd.Reset(idleReadTimeout)
-		n, rerr := body.Read(buf[filled:])
+		want := int(min(pieceSize, seg.end-seg.next+1))
+		watchdog := time.AfterFunc(idleReadTimeout, func() { body.Close() })
+		n, rerr := body.Read(buf[filled:want])
+		watchdog.Stop()
 		filled += n
-
-		if filled == len(buf) || (rerr != nil && filled > 0) {
-			pushN := int64(filled)
-			if sent+pushN > expected {
-				pushN = expected - sent // 截断源站多发的数据
+		if filled > 0 && (first || filled == want || rerr != nil) {
+			if err := e.pushPiece(seg, buf[:filled]); err != nil {
+				return err
 			}
-			if pushN > 0 {
-				if err := e.pushPiece(seg, buf[:pushN]); err != nil {
-					pieceBufPool.Put(buf[:0])
-					return err
-				}
-				sent += pushN
-			}
-			buf = pieceBufPool.Get().([]byte)[:e.piece]
-			filled = 0
+			seg.next += int64(filled)
+			buf = pieceBufPool.Get().([]byte)[:pieceSize]
+			first, filled = false, 0
 		}
-		if sent >= expected {
-			pieceBufPool.Put(buf[:0])
+		if seg.next > seg.end {
 			return nil
 		}
 		if rerr != nil {
-			pieceBufPool.Put(buf[:0])
-			if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
-				return fmt.Errorf("短读: 已收 %d/%d 字节", sent, expected)
-			}
 			return rerr
 		}
 	}
 }
 
 func (e *engine) pushPiece(seg *segment, b []byte) error {
+	p := queuedPiece{data: b}
+	// 优先检查是否队首；被晋升时可跳出原有窗口等待。
 	select {
-	case e.tokens <- struct{}{}:
-	case <-e.ctx.Done():
-		return e.ctx.Err()
+	case <-seg.head:
+	default:
+		select {
+		case <-seg.head:
+		case e.tokens <- struct{}{}:
+			p.token = true
+		case <-e.ctx.Done():
+			return e.ctx.Err()
+		}
 	}
 	select {
-	case seg.pieces <- b:
+	case seg.pieces <- p:
 		return nil
 	case <-e.ctx.Done():
-		<-e.tokens
+		if p.token {
+			<-e.tokens
+		}
 		return e.ctx.Err()
 	}
 }
@@ -776,44 +713,58 @@ func isClientAbort(err error) bool {
 		errors.Is(err, syscall.ECONNRESET)
 }
 
-// streamSingle 源站不支持 Range 时的单流降级：直接转发这份从 0 开始的全量响应
-func streamSingle(w http.ResponseWriter, resp *http.Response) {
-	defer resp.Body.Close()
-	h := w.Header()
-	for k, v := range resp.Header {
-		if shouldSkipCopyHeader(k) {
-			continue
+type firstFlushWriter struct {
+	w     http.ResponseWriter
+	wrote bool
+}
+
+func (s *firstFlushWriter) Write(b []byte) (int, error) {
+	n, err := s.w.Write(b)
+	if err == nil && n > 0 && !s.wrote {
+		s.wrote = true
+		if flushErr := http.NewResponseController(s.w).Flush(); !errors.Is(flushErr, http.ErrNotSupported) {
+			err = flushErr
 		}
-		h.Set(k, strings.Join(v, ","))
 	}
-	h.Set("Cache-Control", "public, max-age=31536000")
-	h.Set("Connection", "keep-alive")
-	if resp.ContentLength > 0 {
-		h.Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
-	}
-	w.WriteHeader(http.StatusOK)
+	return n, err
+}
+
+// streamSingle 不跨上游响应拼接。首读立即写出，后续按原块大小合并。
+func streamSingle(w http.ResponseWriter, body io.Reader) {
+	out := &firstFlushWriter{w: w}
 	buf := make([]byte, 32*1024)
-	if _, err := io.CopyBuffer(w, resp.Body, buf); err != nil && !isClientAbort(err) {
+	for !out.wrote {
+		n, err := body.Read(buf)
+		if n > 0 {
+			if _, writeErr := out.Write(buf[:n]); writeErr != nil {
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+	if _, err := io.CopyBuffer(out, body, buf); err != nil && !isClientAbort(err) {
 		logrus.Debugf("单流转发出错: %v", err)
 	}
 }
 
-// serveEngine 组装 emitter 管道并把引擎数据泵给播放器
-func serveEngine(w http.ResponseWriter, eng *engine) {
-	rp, wp := io.Pipe()
-	emitter := base.NewEmitter(rp, wp)
-	defer func() {
-		if !emitter.IsClosed() {
-			emitter.Close()
+func sendSingleHeaders(w http.ResponseWriter, resp *http.Response) {
+	h := w.Header()
+	for k, v := range resp.Header {
+		if !shouldSkipCopyHeader(k) {
+			h[k] = v
 		}
-	}()
-	go eng.pumpTo(emitter)
-
-	// 32KB 复制缓冲：配合管道背压，防止播放器贪婪拉取导致带宽暴走
-	buf := make([]byte, 32*1024)
-	if _, err := io.CopyBuffer(w, emitter, buf); err != nil && !isClientAbort(err) {
-		logrus.Debugf("io.Copy error: %v", err)
 	}
+	h.Set("Cache-Control", "public, max-age=31536000")
+	h.Set("Connection", "keep-alive")
+	if resp.ContentLength >= 0 {
+		h.Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
+	}
+	if cr := resp.Header.Get("Content-Range"); cr != "" {
+		h.Set("Content-Range", cr)
+	}
+	w.WriteHeader(resp.StatusCode)
 }
 
 // ---------------------------------------------------------------------------
@@ -966,28 +917,29 @@ func handleGetMethod(w http.ResponseWriter, req *http.Request) {
 	}
 	originHeaders.Set("Accept-Encoding", "identity")
 
+	playerRange := req.Header.Get("Range")
+	rr := parsePlayerRange(playerRange)
+	originHeaders.Del("Range")
+	if originHeaders.Get("User-Agent") == "" {
+		originHeaders.Set("User-Agent", base.UserAgent)
+	}
+	key := originCacheKey(url, originHeaders)
 	jar, _ := cookiejar.New(nil)
-	if cookies := req.Cookies(); len(cookies) > 0 {
-		if u, err := handleUrl.Parse(url); err == nil {
-			jar.SetCookies(u, cookies)
+
+	if req.Method == http.MethodHead {
+		info := getCachedOrigin(key)
+		if info == nil {
+			var err error
+			info, err = probeAndCache(req.Context(), url, key, originHeaders, jar)
+			if err != nil {
+				http.Error(w, fmt.Sprintf("下载链接失败: %v", err), http.StatusBadGateway)
+				return
+			}
 		}
-	}
-
-	isHead := req.Method == http.MethodHead
-	rr := parsePlayerRange(req.Header.Get("Range"))
-
-	info := getCachedOrigin(url)
-	if isHead || (rr.suffix && info == nil) {
-		var err error
-		info, err = probeAndCache(url, originHeaders, jar)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("下载 %v 链接失败: %v", url, err), http.StatusBadGateway)
+		if !info.ranges || info.total <= 0 && !rr.present {
+			sendSingleHeaders(w, &http.Response{Header: info.hdr, ContentLength: info.total, StatusCode: http.StatusOK})
 			return
 		}
-	}
-
-	// HEAD：只回响应头
-	if isHead {
 		start, end, ok := resolveRange(rr, info.total)
 		if !ok {
 			send416(w, info.total)
@@ -997,147 +949,128 @@ func handleGetMethod(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// 源站不支持 Range（探测/缓存获知）：单流降级
-	if info != nil && !info.ranges {
-		logrus.Warnf("源站不支持断点续传，降级为单流转发: %s", url)
-		streamWithoutRange(w, req, url, originHeaders, jar)
-		return
+	// 常规 GET 不依赖旧缓存决定对播放器承诺的长度/版本。首个请求覆盖所需完整区间，
+	// 这样无强验证器的源也能以同一次响应流式转发，不需探测或跨响应拼接。
+	upstreamRange := "bytes=0-"
+	if rr.present {
+		upstreamRange = playerRange
 	}
-
-	segSize := resolveSegSize(strSegSize)
-
-	// 命中缓存：立即写播放器响应头（0 额外往返），引擎随后开播
-	if info != nil && info.total > 0 {
-		start, end, ok := resolveRange(rr, info.total)
-		if !ok {
-			send416(w, info.total)
-			return
+	var suffixInfo *originInfo
+	if rr.suffix {
+		suffixInfo = getCachedOrigin(key)
+		if suffixInfo == nil {
+			var err error
+			suffixInfo, err = probeAndCache(req.Context(), url, key, originHeaders, jar)
+			if err != nil {
+				http.Error(w, fmt.Sprintf("下载链接失败: %v", err), http.StatusBadGateway)
+				return
+			}
 		}
-		sendRangeHeaders(w, info.hdr, info.total, start, end, rr.present)
-		eng := newEngine(req.Context(), url, originHeaders, jar, start, end, segSize, int64(windowMB)*1024*1024)
-		eng.seed(eng.newSegment(start), nil)
-		threads := pickThreads(end-start+1, segSize, strThread)
-		logrus.Debugf("Proxy data transfer(cached): thread=%d, segSize=%d, range=%d-%d", threads, segSize, start, end)
-		eng.start(threads)
-		serveEngine(w, eng)
-		return
-	}
-
-	// 冷启动：leader 直接以播放器请求的偏移发起首个请求，
-	// 响应头到达后立即写播放器头并开始流式转发（首字节 ≈ 1 个源站 RTT）
-	leaderStart := int64(0)
-	leaderEndCap := int64(-1)
-	if rr.present && !rr.suffix {
-		leaderStart = rr.start
-		if rr.exact {
-			leaderEndCap = rr.end
+		if !suffixInfo.ranges {
+			upstreamRange = ""
+		} else if start, _, ok := resolveRange(rr, suffixInfo.total); ok {
+			upstreamRange = fmt.Sprintf("bytes=%d-", start)
 		}
 	}
-	seg0End := leaderStart + segSize - 1
-	if leaderEndCap >= 0 && seg0End > leaderEndCap {
-		seg0End = leaderEndCap
-	}
-	seg0 := &segment{start: leaderStart, end: seg0End, pieces: make(chan []byte, 2)}
 
-	leaderReq, err := http.NewRequestWithContext(req.Context(), http.MethodGet, url, nil)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("构建请求失败: %v", err), http.StatusInternalServerError)
-		return
-	}
-	lh := originHeaders.Clone()
-	lh.Set("Range", fmt.Sprintf("bytes=%d-%d", seg0.start, seg0.end))
-	leaderReq.Header = lh
-	leaderReq.Header.Set("Accept-Encoding", "identity")
-	// leader 单独挂 cookie jar
+	ctx, cancel := context.WithCancel(req.Context())
+	defer cancel()
 	lc := *base.StreamClient
 	lc.Jar = jar
-	leaderResp, err := lc.Do(leaderReq)
+	open := func(rangeHeader string) (*http.Response, error) {
+		leaderReq, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return nil, err
+		}
+		leaderReq.Header = originHeaders.Clone()
+		if rangeHeader != "" {
+			leaderReq.Header.Set("Range", rangeHeader)
+		}
+		return lc.Do(leaderReq)
+	}
+	leaderResp, err := open(upstreamRange)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("下载 %v 链接失败: %v", url, err), http.StatusBadGateway)
+		http.Error(w, fmt.Sprintf("下载链接失败: %v", err), http.StatusBadGateway)
 		return
 	}
-
-	// 源站忽略 Range（返回 200 全量）：直接单流转发这份已打开的响应
-	if leaderResp.StatusCode == http.StatusOK {
-		logrus.Warnf("源站忽略Range请求，降级为单流转发: %s", url)
-		streamSingle(w, leaderResp)
+	defer func() { leaderResp.Body.Close() }()
+	if suffixInfo != nil && upstreamRange != playerRange && suffixInfo.ranges {
+		_, _, total, ok := parseContentRange(leaderResp)
+		if (ok && total != suffixInfo.rawTotal) || leaderResp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+			// 探测与数据之间长度变化：只使用源站重新求值的后缀区间。
+			leaderResp.Body.Close()
+			fresh, err := open(playerRange)
+			if err != nil {
+				http.Error(w, fmt.Sprintf("下载链接失败: %v", err), http.StatusBadGateway)
+				return
+			}
+			leaderResp = fresh
+		}
+	}
+	if leaderResp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+		w.Header().Set("Content-Range", leaderResp.Header.Get("Content-Range"))
+		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 		return
 	}
-	if leaderResp.StatusCode != http.StatusPartialContent {
-		defer leaderResp.Body.Close()
+	if leaderResp.StatusCode != http.StatusOK && leaderResp.StatusCode != http.StatusPartialContent {
 		http.Error(w, leaderResp.Status, leaderResp.StatusCode)
 		return
 	}
-
-	info = normalizeOrigin(copyHeader(leaderResp.Header), url)
-
-	// 总大小未知（极罕见）：把 leader 这一路作为精确区间直接回给播放器
-	if info.total <= 0 {
-		h := w.Header()
-		for k, v := range leaderResp.Header {
-			if shouldSkipCopyHeader(k) {
-				continue
-			}
-			h.Set(k, strings.Join(v, ","))
-		}
-		h.Set("Content-Range", fmt.Sprintf("bytes %d-%d/*", seg0.start, seg0.end))
-		h.Set("Content-Length", strconv.FormatInt(seg0.end-seg0.start+1, 10))
-		h.Set("Cache-Control", "public, max-age=31536000")
-		h.Set("Connection", "keep-alive")
-		w.WriteHeader(http.StatusPartialContent)
-		buf := make([]byte, 32*1024)
-		if _, err := io.CopyBuffer(w, leaderResp.Body, buf); err != nil && !isClientAbort(err) {
-			logrus.Debugf("未知大小单流转发出错: %v", err)
-		}
-		leaderResp.Body.Close()
+	if !identityEncoded(leaderResp.Header) {
+		http.Error(w, "源站未返回 identity 编码", http.StatusBadGateway)
+		return
+	}
+	info := normalizeOrigin(leaderResp.Header.Clone(), url)
+	if leaderResp.StatusCode == http.StatusOK {
+		info.ranges = false
+		cacheOrigin(key, info)
+		sendSingleHeaders(w, leaderResp)
+		streamSingle(w, leaderResp.Body)
 		return
 	}
 
-	if info.total > 0 {
-		mediaCache.Set(url+"#Origin", info, cacheTTL)
+	originStart, originEnd, total, valid := parseContentRange(leaderResp)
+	if !valid {
+		http.Error(w, "源站返回无效 Content-Range", http.StatusBadGateway)
+		return
+	}
+	if total == 0 {
+		if !rr.suffix && originStart != rr.start || rr.exact && originEnd > rr.end {
+			http.Error(w, "源站返回的区间与请求不符", http.StatusBadGateway)
+			return
+		}
+		sendSingleHeaders(w, leaderResp)
+		streamSingle(w, io.LimitReader(leaderResp.Body, originEnd-originStart+1))
+		return
 	}
 
 	start, end, ok := resolveRange(rr, info.total)
 	if !ok {
-		leaderResp.Body.Close()
 		send416(w, info.total)
 		return
 	}
-	if end < seg0.end {
-		seg0.end = end
+	if originStart != start || rr.exact && originEnd > min(rr.end, total-1) {
+		http.Error(w, "源站返回的区间与请求不符", http.StatusBadGateway)
+		return
 	}
-
-	sendRangeHeaders(w, info.hdr, info.total, start, end, rr.present)
-
-	eng := newEngine(req.Context(), url, originHeaders, jar, start, end, segSize, int64(windowMB)*1024*1024)
-	eng.seed(seg0, leaderResp)
+	cacheOrigin(key, info)
+	segSize := resolveSegSize(strSegSize)
 	threads := pickThreads(end-start+1, segSize, strThread)
-	logrus.Debugf("Proxy data transfer: thread=%d, segSize=%d, range=%d-%d, total=%d", threads, segSize, start, end, info.total)
-	eng.start(threads)
-	serveEngine(w, eng)
-}
-
-// streamWithoutRange 主动发一个不带 Range 的请求，把全量数据单流转发
-func streamWithoutRange(w http.ResponseWriter, req *http.Request, url string, headers http.Header, jar *cookiejar.Jar) {
-	httpReq, err := http.NewRequestWithContext(req.Context(), http.MethodGet, url, nil)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("构建请求失败: %v", err), http.StatusInternalServerError)
-		return
+	partial := rr.present
+	if info.validator == "" {
+		if originEnd < end {
+			// 不伪装成完整响应，也不另起一个无法确认同版本的请求。
+			end, partial = originEnd, true
+		}
+		segSize, threads = end-start+1, 1
+	} else if threads == 1 {
+		segSize = end - start + 1 // 单线程直接用已有响应，不无故关闭重开。
 	}
-	httpReq.Header = headers.Clone()
-	lc := *base.StreamClient
-	lc.Jar = jar
-	resp, err := lc.Do(httpReq)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("下载 %v 链接失败: %v", url, err), http.StatusBadGateway)
-		return
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
-		defer resp.Body.Close()
-		http.Error(w, resp.Status, resp.StatusCode)
-		return
-	}
-	streamSingle(w, resp)
+	sendRangeHeaders(w, info.hdr, info.total, start, end, partial)
+	eng := newEngine(ctx, cancel, url, originHeaders, &lc, info, leaderResp, start, end, segSize, int64(windowMB)*1024*1024)
+	eng.start(threads, leaderResp, originEnd)
+	defer eng.stop()
+	eng.pumpTo(&firstFlushWriter{w: w})
 }
 
 // resolveSegSize 解析 URL 的 size/chunkSize 参数（兼容旧版的 K/M/B 单位格式）

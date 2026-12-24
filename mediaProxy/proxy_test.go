@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -23,6 +24,7 @@ import (
 
 type testOrigin struct {
 	data     []byte
+	etag     string
 	latency  time.Duration // 响应头之前的延迟
 	throttle time.Duration // 每 64KB 的发送延迟（模拟限速）
 	noRange  bool          // 无视 Range 头，永远返回 200 全量
@@ -66,6 +68,9 @@ func (o *testOrigin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if o.etag != "" {
+		w.Header().Set("ETag", o.etag)
+	}
 	if o.hook != nil && o.hook(o, w, r, start, end) {
 		return
 	}
@@ -343,7 +348,7 @@ func TestAuthRequired(t *testing.T) {
 
 func TestMultiThreadEngaged(t *testing.T) {
 	data := fillData(8 << 20)
-	o := &testOrigin{data: data}
+	o := &testOrigin{data: data, etag: `"stable"`, throttle: time.Millisecond}
 	origin := setupOrigin(t, o)
 	proxy := setupProxy(t)
 
@@ -369,7 +374,7 @@ func TestMultiThreadEngaged(t *testing.T) {
 // 且首字节只等待一次源站 RTT（旧架构需要 探测RTT + 首分片RTT）。
 func TestFastStartAndNoProbe(t *testing.T) {
 	data := fillData(4 << 20)
-	o := &testOrigin{data: data, latency: 1200 * time.Millisecond}
+	o := &testOrigin{data: data, etag: `"stable"`, latency: 1200 * time.Millisecond}
 	origin := setupOrigin(t, o)
 	proxy := setupProxy(t)
 
@@ -404,13 +409,333 @@ func TestFastStartAndNoProbe(t *testing.T) {
 	}
 }
 
+func TestFirstReadVisibleBeforeOriginContinues(t *testing.T) {
+	for _, mode := range []string{"parallel-cold", "parallel-warm", "unversioned", "no-range"} {
+		t.Run(mode, func(t *testing.T) {
+			data := fillData(512 << 10)
+			release := make(chan struct{})
+			o := &testOrigin{data: data, noRange: mode == "no-range"}
+			o.hook = func(o *testOrigin, w http.ResponseWriter, r *http.Request, start, end int64) bool {
+				if mode == "parallel-cold" || mode == "parallel-warm" {
+					w.Header().Set("ETag", `"stable"`)
+				}
+				if start != 0 || r.URL.Query().Get("hold") == "" || end == 1023 {
+					return false
+				}
+				if mode == "no-range" {
+					w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+					w.WriteHeader(http.StatusOK)
+				} else {
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+					w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
+					w.WriteHeader(http.StatusPartialContent)
+				}
+				w.Write(data[:17]) // 远小于引擎合并块和 net/http 隐式缓冲
+				w.(http.Flusher).Flush()
+				select {
+				case <-release:
+					o.writeBody(w, data[17:end+1])
+				case <-r.Context().Done():
+				}
+				return true
+			}
+			origin := setupOrigin(t, o)
+			proxy := setupProxy(t)
+			u := proxy.URL + "/?size=128K&thread=4&url=" + url.QueryEscape(origin.URL+"?hold=yes")
+			if mode == "parallel-warm" {
+				resp, err := http.Head(u)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp.Body.Close()
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("源站暂停时未收到首块: %v", err)
+			}
+			defer resp.Body.Close()
+			prefix := make([]byte, 17)
+			if _, err := io.ReadFull(resp.Body, prefix); err != nil || !bytes.Equal(prefix, data[:17]) {
+				t.Fatalf("源站暂停时首块 = %v, err = %v", prefix, err)
+			}
+			close(release)
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || !bytes.Equal(body, data[17:]) {
+				t.Fatalf("完整响应后缀 = %d 字节, err = %v", len(body), err)
+			}
+		})
+	}
+}
+
+func TestUnversionedOriginServedFromOneResponse(t *testing.T) {
+	for _, validator := range []string{"", `W/"same"`} {
+		t.Run(validator, func(t *testing.T) {
+			data := fillData(512 << 10)
+			o := &testOrigin{data: data}
+			o.hook = func(_ *testOrigin, w http.ResponseWriter, _ *http.Request, start, end int64) bool {
+				w.Header().Set("ETag", validator)
+				if start == 0 {
+					return false
+				}
+				// 同 URL、总长、弱 ETag、合法 Range，第二个响应仍可能是不同内容。
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+				w.WriteHeader(http.StatusPartialContent)
+				w.Write(bytes.Repeat([]byte{0xff}, int(end-start+1)))
+				return true
+			}
+			origin := setupOrigin(t, o)
+			proxy := setupProxy(t)
+			resp, err := proxyGet(proxy.URL, origin.URL, "size=128K&thread=4")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			got, err := io.ReadAll(resp.Body)
+			if _, n := o.stats(); err != nil || !bytes.Equal(got, data) || n != 1 {
+				t.Fatalf("无可靠版本必须只转发一个响应: 长度 %d, 请求 %d, err %v", len(got), n, err)
+			}
+		})
+	}
+}
+
+func TestOriginShortRangeKeepsValidPrefix(t *testing.T) {
+	const firstEnd = 70001
+	for _, etag := range []string{"", `"stable"`} {
+		t.Run(etag, func(t *testing.T) {
+			data := fillData(512 << 10)
+			o := &testOrigin{data: data, etag: etag}
+			o.hook = func(_ *testOrigin, w http.ResponseWriter, _ *http.Request, start, end int64) bool {
+				if start != 101 {
+					return false
+				}
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes 101-%d/%d", firstEnd, len(data)))
+				w.Header().Set("Content-Length", strconv.Itoa(firstEnd-101+1))
+				w.WriteHeader(http.StatusPartialContent)
+				w.Write(data[101 : firstEnd+1])
+				return true
+			}
+			origin := setupOrigin(t, o)
+			proxy := setupProxy(t)
+			req, _ := http.NewRequest(http.MethodGet, proxy.URL+"/?size=128K&url="+url.QueryEscape(origin.URL), nil)
+			req.Header.Set("Range", "bytes=101-")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			wantEnd := len(data) - 1
+			if etag == "" {
+				wantEnd = firstEnd
+			}
+			wantRange := fmt.Sprintf("bytes 101-%d/%d", wantEnd, len(data))
+			got, err := io.ReadAll(resp.Body)
+			if resp.StatusCode != http.StatusPartialContent || resp.Header.Get("Content-Range") != wantRange || err != nil || !bytes.Equal(got, data[101:wantEnd+1]) {
+				t.Fatalf("合法较短区间处理错误: status %d, range %q, 长度 %d, err %v", resp.StatusCode, resp.Header.Get("Content-Range"), len(got), err)
+			}
+		})
+	}
+}
+
+func TestChangedRepresentationStopsAtContiguousPrefix(t *testing.T) {
+	const size = 128 << 10
+	for _, changed := range []string{"etag", "total", "missing-content-range", "redirect-target"} {
+		t.Run(changed, func(t *testing.T) {
+			data := fillData(3 * size)
+			o := &testOrigin{data: data}
+			o.hook = func(_ *testOrigin, w http.ResponseWriter, r *http.Request, start, end int64) bool {
+				w.Header().Set("ETag", `"stable"`)
+				if start != size {
+					return false
+				}
+				if changed == "redirect-target" && r.URL.Path != "/other" {
+					http.Redirect(w, r, "/other", http.StatusFound)
+					return true
+				}
+				total := len(data)
+				if changed == "total" {
+					total++
+				}
+				if changed == "etag" {
+					w.Header().Set("ETag", `"different"`)
+				}
+				if changed != "missing-content-range" {
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+				}
+				w.WriteHeader(http.StatusPartialContent)
+				w.Write(bytes.Repeat([]byte{0xff}, int(end-start+1)))
+				return true
+			}
+			origin := setupOrigin(t, o)
+			proxy := setupProxy(t)
+			resp, err := proxyGet(proxy.URL, origin.URL, "size=128K&thread=3")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			got, err := io.ReadAll(resp.Body)
+			if err != io.ErrUnexpectedEOF || !bytes.Equal(got, data[:size]) {
+				t.Fatalf("不得拼接不一致分段: 前缀 %d 字节, err %v", len(got), err)
+			}
+		})
+	}
+}
+
+func TestShortReadResumesFromPublishedOffset(t *testing.T) {
+	const size = 128 << 10
+	data := fillData(3*size + 510)
+	for i := range data {
+		data[i] ^= byte(i >> 8) // 让 256 字节整数倍位移也可检测
+	}
+	o := &testOrigin{data: data}
+	var starts sync.Map
+	o.hook = func(_ *testOrigin, w http.ResponseWriter, r *http.Request, start, end int64) bool {
+		w.Header().Set("ETag", `"stable"`)
+		if start != 0 && r.Header.Get("If-Range") != `"stable"` {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return true
+		}
+		if start != 0 && start != size {
+			return false
+		}
+		if _, retried := starts.LoadOrStore(start, true); retried {
+			return false
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+		w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(data[start : start+731])
+		return true
+	}
+	origin := setupOrigin(t, o)
+	proxy := setupProxy(t)
+	resp, err := proxyGet(proxy.URL, origin.URL, "size=128K&thread=3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	got, err := io.ReadAll(resp.Body)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("短读重试不得重放或跳过字节: 长度 %d, err %v", len(got), err)
+	}
+}
+
+func TestSmallWindowReservesQueueHead(t *testing.T) {
+	const size = 128 << 10
+	data := fillData(24 * size)
+	o := &testOrigin{data: data}
+	o.hook = func(_ *testOrigin, w http.ResponseWriter, r *http.Request, start, end int64) bool {
+		w.Header().Set("ETag", `"stable"`)
+		if start != 0 {
+			return false
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+		w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
+		w.WriteHeader(http.StatusPartialContent)
+		w.(http.Flusher).Flush()
+		select {
+		case <-time.After(250 * time.Millisecond):
+			o.writeBody(w, data[:end+1])
+		case <-r.Context().Done():
+		}
+		return true
+	}
+	origin := setupOrigin(t, o)
+	proxy := setupProxy(t)
+	windowMB = 1
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get(proxy.URL + "/?size=128K&thread=24&url=" + url.QueryEscape(origin.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	got, err := io.ReadAll(resp.Body)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("队首不能被已占满窗口的 followers 饿死: 长度 %d, err %v", len(got), err)
+	}
+}
+
+func TestHeadCacheVariesByForwardedRepresentation(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		length := 17
+		if r.Header.Get("X-Flavor") == "b" {
+			length = 23
+		}
+		http.ServeContent(w, r, "data.bin", time.Time{}, bytes.NewReader(make([]byte, length)))
+	}))
+	defer origin.Close()
+	proxy := setupProxy(t)
+	for _, check := range []struct {
+		method, flavor, byteRange string
+		length                    int64
+	}{
+		{http.MethodHead, "a", "", 17},
+		{http.MethodGet, "b", "bytes=17-", 6},
+		{http.MethodHead, "b", "bytes=-2", 2},
+		{http.MethodHead, "a", "bytes=-4", 4},
+	} {
+		// HEAD a 的冷探测仅应发生一次；后续 HEAD a 使用缓存，即使源已不可用。
+		req, _ := http.NewRequest(check.method, proxy.URL+"/?url="+url.QueryEscape(origin.URL), nil)
+		req.Header.Set("X-Flavor", check.flavor)
+		req.Header.Set("Range", check.byteRange)
+		if check.byteRange == "bytes=-4" {
+			origin.Close()
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.ContentLength != check.length {
+			t.Fatalf("%s %s %s Content-Length = %d, want %d (status %d)", check.method, check.flavor, check.byteRange, resp.ContentLength, check.length, resp.StatusCode)
+		}
+	}
+}
+
+func TestColdHeadCancelsOriginProbe(t *testing.T) {
+	entered, canceled := make(chan struct{}), make(chan struct{})
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		select {
+		case <-r.Context().Done():
+			close(canceled)
+		case <-time.After(2 * time.Second):
+			w.WriteHeader(http.StatusBadGateway)
+		}
+	}))
+	defer origin.Close()
+	proxy := setupProxy(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodHead, proxy.URL+"/?url="+url.QueryEscape(origin.URL), nil)
+	go func() {
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("源站未收到 HEAD 探测")
+	}
+	cancel()
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("取消 HEAD 未取消在飞源站探测")
+	}
+}
+
 // ---------------------------------------------------------------------------
 // 故障注入：重试 / 降级 / 平滑结束
 // ---------------------------------------------------------------------------
 
 func TestRetryOn429(t *testing.T) {
 	data := fillData(6 << 20)
-	o := &testOrigin{data: data}
+	o := &testOrigin{data: data, etag: `"stable"`}
 	var failedOnce sync.Map
 	o.hook = func(o *testOrigin, w http.ResponseWriter, r *http.Request, start, end int64) bool {
 		if start >= 2<<20 {
@@ -441,16 +766,16 @@ func TestRetryOn429(t *testing.T) {
 
 func TestBadContentRangeRetry(t *testing.T) {
 	data := fillData(6 << 20)
-	o := &testOrigin{data: data}
+	o := &testOrigin{data: data, etag: `"stable"`}
 	var badOnce sync.Map
 	o.hook = func(o *testOrigin, w http.ResponseWriter, r *http.Request, start, end int64) bool {
 		if start > 0 {
 			if _, loaded := badOnce.LoadOrStore("k", true); !loaded {
 				// 返回错位的 Content-Range，模拟 CDN 串片
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start+1024, end+1024, len(o.data)))
-				w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start+1024, end, len(o.data)))
+				w.Header().Set("Content-Length", strconv.FormatInt(end-start-1024+1, 10))
 				w.WriteHeader(206)
-				w.Write(o.data[start : end+1])
+				w.Write(o.data[start+1024 : end+1])
 				return true
 			}
 		}
@@ -477,7 +802,8 @@ func Test416MidStreamCleanEnd(t *testing.T) {
 	data := fillData(6 << 20)
 	o := &testOrigin{data: data}
 	o.hook = func(o *testOrigin, w http.ResponseWriter, r *http.Request, start, end int64) bool {
-		if start == 4<<20 {
+		w.Header().Set("ETag", `"stable"`)
+		if start == 2<<20 {
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", len(o.data)))
 			w.WriteHeader(416)
 			return true
@@ -503,8 +829,8 @@ func Test416MidStreamCleanEnd(t *testing.T) {
 	if elapsed > 5*time.Second {
 		t.Fatalf("416后未及时结束: 耗时 %s", elapsed)
 	}
-	if len(got) < 4<<20-128*1024 || len(got) > 4<<20 {
-		t.Fatalf("416后应平滑结束在约4MB处, 实际 %d bytes", len(got))
+	if len(got) != 2<<20 || readErr != io.ErrUnexpectedEOF {
+		t.Fatalf("416后必须停在2MB缺口，实际 %d 字节，err %v", len(got), readErr)
 	}
 	if string(got) != string(data[:len(got)]) {
 		t.Fatal("416前缀数据不一致")
@@ -539,7 +865,7 @@ func TestNoRangeOriginFallback(t *testing.T) {
 
 func TestSeekAbortNoLeak(t *testing.T) {
 	data := fillData(8 << 20)
-	o := &testOrigin{data: data, throttle: 20 * time.Millisecond}
+	o := &testOrigin{data: data, etag: `"stable"`, throttle: 20 * time.Millisecond}
 	origin := setupOrigin(t, o)
 	proxy := setupProxy(t)
 
