@@ -16,7 +16,7 @@ drpy/TVBox 插件库：用 Go 编写并交叉编译为跨平台二进制，为 d
 
 ```bash
 # mediaProxy（在 mediaProxy/ 目录下）
-go run proxy.go -port 5575 -debug   # 本地调试，默认端口 57574、auth 默认 drpys
+go run . -port 5575 -debug   # 本地调试，默认端口 57574、auth 默认 drpys
 go build ./... && go vet ./...      # 编译/静态检查
 go test ./...                       # 测试（proxy_test.go 用 httptest 模拟源站，含故障注入）
 make build                          # 当前平台（输出 build/）

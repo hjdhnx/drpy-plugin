@@ -341,7 +341,8 @@ type engine struct {
 	validator     string
 
 	end, nextStart, segSize int64
-	tokens                  chan struct{} // 队首由自身有界通道限流，不占预读令牌
+	tokens                 chan struct{} // 旧入口的预读片窗口
+	rangeSlots             chan struct{} // 安全会话共享：请求前预留整块，消费后归还
 
 	mu     sync.Mutex
 	cond   *sync.Cond
@@ -351,12 +352,18 @@ type engine struct {
 }
 
 func newEngine(ctx context.Context, cancel context.CancelFunc, url string, headers http.Header, client *http.Client, info *originInfo, first *http.Response, start, end, segSize, windowBytes int64) *engine {
+	return newEngineWithWindow(ctx, cancel, url, headers, client, info, first,
+		start, end, segSize, make(chan struct{}, max(1, int(windowBytes/pieceSize))), nil)
+}
+
+// 安全会话预留的是完整 Range 段；旧接口仍沿用自己的预读片窗口。
+func newEngineWithWindow(ctx context.Context, cancel context.CancelFunc, url string, headers http.Header, client *http.Client, info *originInfo, first *http.Response, start, end, segSize int64, tokens, rangeSlots chan struct{}) *engine {
 	e := &engine{
 		ctx: ctx, cancel: cancel,
 		url: url, finalURL: first.Request.URL.String(), headers: headers, client: client,
 		total: info.rawTotal, validator: info.validator,
 		end: end, nextStart: start, segSize: segSize,
-		tokens: make(chan struct{}, max(1, int(windowBytes/pieceSize))),
+		tokens: tokens, rangeSlots: rangeSlots,
 	}
 	e.cond = sync.NewCond(&e.mu)
 	return e
@@ -397,11 +404,25 @@ func (e *engine) start(threads int, firstResp *http.Response, firstEnd int64) {
 
 func (e *engine) runFollowers() {
 	for e.ctx.Err() == nil {
+		if e.rangeSlots != nil {
+			select {
+			case e.rangeSlots <- struct{}{}:
+			case <-e.ctx.Done():
+				return
+			}
+		}
 		seg := e.claim(e.end)
 		if seg == nil {
+			e.releaseRange()
 			return
 		}
 		e.downloadSegment(seg, nil)
+	}
+}
+
+func (e *engine) releaseRange() {
+	if e.rangeSlots != nil {
+		<-e.rangeSlots
 	}
 }
 
@@ -410,8 +431,12 @@ func (e *engine) stop() {
 	e.wg.Wait()
 	for _, seg := range e.segs {
 		for p := range seg.pieces {
+			if p.token {
+				<-e.tokens
+			}
 			pieceBufPool.Put(p.data[:0])
 		}
+		e.releaseRange()
 	}
 }
 
@@ -448,7 +473,11 @@ func (e *engine) pumpTo(w *firstFlushWriter) {
 		}
 		if seg.err != nil {
 			if e.ctx.Err() == nil && !errors.Is(seg.err, errRangeNotSatisfiable) {
-				logrus.Debugf("分段 %d-%d 终止: %v", seg.start, seg.end, seg.err)
+				if e.rangeSlots != nil {
+					logrus.Debug("安全会话分段中止")
+				} else {
+					logrus.Debugf("分段 %d-%d 终止: %v", seg.start, seg.end, seg.err)
+				}
 			}
 			return
 		}
@@ -456,6 +485,7 @@ func (e *engine) pumpTo(w *firstFlushWriter) {
 		e.segs[0] = nil
 		e.segs = e.segs[1:]
 		e.mu.Unlock()
+		e.releaseRange()
 	}
 }
 
@@ -603,16 +633,18 @@ func (e *engine) streamBody(seg *segment, body io.ReadCloser, first bool) error 
 
 func (e *engine) pushPiece(seg *segment, b []byte) error {
 	p := queuedPiece{data: b}
-	// 优先检查是否队首；被晋升时可跳出原有窗口等待。
-	select {
-	case <-seg.head:
-	default:
+	if e.rangeSlots == nil {
+		// 旧模式的队首可跳出预读窗口，不与后段争令牌。
 		select {
 		case <-seg.head:
-		case e.tokens <- struct{}{}:
-			p.token = true
-		case <-e.ctx.Done():
-			return e.ctx.Err()
+		default:
+			select {
+			case <-seg.head:
+			case e.tokens <- struct{}{}:
+				p.token = true
+			case <-e.ctx.Done():
+				return e.ctx.Err()
+			}
 		}
 	}
 	select {
@@ -730,7 +762,7 @@ func (s *firstFlushWriter) Write(b []byte) (int, error) {
 }
 
 // streamSingle 不跨上游响应拼接。首读立即写出，后续按原块大小合并。
-func streamSingle(w http.ResponseWriter, body io.Reader) {
+func streamSingle(w http.ResponseWriter, body io.Reader, logDetails bool) {
 	out := &firstFlushWriter{w: w}
 	buf := make([]byte, 32*1024)
 	for !out.wrote {
@@ -744,7 +776,7 @@ func streamSingle(w http.ResponseWriter, body io.Reader) {
 			return
 		}
 	}
-	if _, err := io.CopyBuffer(out, body, buf); err != nil && !isClientAbort(err) {
+	if _, err := io.CopyBuffer(out, body, buf); err != nil && logDetails && !isClientAbort(err) {
 		logrus.Debugf("单流转发出错: %v", err)
 	}
 }
@@ -1025,7 +1057,7 @@ func handleGetMethod(w http.ResponseWriter, req *http.Request) {
 		info.ranges = false
 		cacheOrigin(key, info)
 		sendSingleHeaders(w, leaderResp)
-		streamSingle(w, leaderResp.Body)
+		streamSingle(w, leaderResp.Body, true)
 		return
 	}
 
@@ -1040,7 +1072,7 @@ func handleGetMethod(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		sendSingleHeaders(w, leaderResp)
-		streamSingle(w, io.LimitReader(leaderResp.Body, originEnd-originStart+1))
+		streamSingle(w, io.LimitReader(leaderResp.Body, originEnd-originStart+1), true)
 		return
 	}
 
@@ -1285,6 +1317,11 @@ func main() {
 	enableContentTypeGuess = *guessType
 	base.DnsResolverIP = *dns
 	base.InitClient()
+	// 本机安全会话（宿主注入控制密钥/就绪元数据时才启动；旧监听器不注册
+	// 任何 /v1 路由，old 参数/端口行为保持不变）。
+	if sessions := startSessionFromEnv(); sessions != nil {
+		defer sessions.stopServer()
+	}
 	var server = http.Server{
 		Addr:              ":" + *port,
 		Handler:           http.HandlerFunc(handleMethod),

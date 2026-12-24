@@ -27,13 +27,13 @@
 
 ```powershell
 cd mediaProxy
-go run proxy.go -port 5575
+go run . -port 5575
 ```
 
 如果需要查看更详细的调试信息（例如每个分片的下载情况、错误日志），请添加 `-debug` 参数：
 
 ```powershell
-go run proxy.go -debug -port 5575
+go run . -debug -port 5575
 ```
 
 ## 3. 测试与模拟播放器请求
@@ -66,7 +66,7 @@ go run proxy.go -debug -port 5575
 当遇到播放截断、无法拖拽等问题时，通常是因为 HTTP Range 处理或并发控制不当。以下是常见的排查点：
 
 - **观察 Debug 日志**: 
-  检查 `go run proxy.go -debug` 输出的日志，特别关注 `statusCode`、`Range` 以及 `ProxyRead/ProxyWorker` 相关的报错。
+  检查 `go run . -debug` 输出的日志，特别关注 `statusCode`、`Range` 以及 `ProxyRead/ProxyWorker` 相关的报错。
 - **416 错误处理**:
   如果是首请求，返回源站的 416；如果是流中的分段，停止在该分段首个缺失字节，不能继续发送后段或重试 416。
 - **429/503 频率限制**: 
@@ -89,7 +89,7 @@ go test ./...        # 正确性、秒级起播(免探测)、多线程生效、�
 
 ## 5. 编译 Android 二进制文件
 
-在本地测试通过后，需要将 `proxy.go` 交叉编译为 Android 平台可执行文件。
+在本地测试通过后，需要将 `mediaProxy` 包交叉编译为 Android 平台可执行文件。
 
 在 `mediaProxy` 目录下，直接运行提供的 PowerShell 脚本：
 
