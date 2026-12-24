@@ -89,7 +89,22 @@ go test ./...        # 正确性、秒级起播(免探测)、多线程生效、�
 
 ## 5. 编译 Android 二进制文件
 
-在本地测试通过后，需要将 `mediaProxy` 包交叉编译为 Android 平台可执行文件。
+### 5.1 DsPlayer Android 市场包
+
+Android 插件子进程不能依赖 Linux `/etc/resolv.conf`：纯 Go `GOOS=linux` 构建会把 DNS 查询发到无服务的 `127.0.0.1:53` / `[::1]:53`。市场 Android 包必须用 Android NDK 的 `GOOS=android` + `CGO_ENABLED=1`，让 `net.DefaultResolver` 走 Android 系统 `getaddrinfo`；新版安全会话的地址预检、实际回源和重定向校验共用这条解析路径。
+
+```powershell
+powershell -File .\scripts\build_market_android.ps1 -Ndk "<NDK目录>"
+python -I market_zip.py --ver <version> --platform android `
+  --android build\mediaProxy-android
+```
+
+不要把 `build_goproxy.ps1` 产出的 `GOOS=linux CGO_ENABLED=0` 二进制作为 DsPlayer Android 市场包；它仍可用于旧的 TVBox/JAR 兼容链路。`market_zip.py` 会读取 Go build metadata 拒绝错误目标。Windows 市场包继续使用 `GOOS=windows CGO_ENABLED=0`。
+
+
+### 5.2 旧 TVBox/JAR 二进制
+
+在本地测试通过后，可将 `mediaProxy` 交叉编译为旧 TVBox/JAR 链路使用的 Android 可执行文件。
 
 在 `mediaProxy` 目录下，直接运行提供的 PowerShell 脚本：
 

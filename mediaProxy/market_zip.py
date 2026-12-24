@@ -10,7 +10,9 @@
 #   go 构建 win：CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build \
 #     -ldflags="-s -w -X main.Version=$(git describe --tags --always)" \
 #     -trimpath -o build/mediaProxy_windows_amd64.exe .
-#   安卓包：python market_zip.py --ver 1.2.2 --platform android \
+#   安卓包（NDK，使用 Android 系统 DNS）：
+#   powershell -File scripts/build_market_android.ps1 -Ndk <NDK 路径>
+#   python market_zip.py --ver <安卓市场版本> --platform android \
 #     --android build/mediaProxy-android
 #   win 包：python market_zip.py --ver 1.0.0 --platform win32 \
 #     --win build/mediaProxy-win.exe
@@ -18,6 +20,8 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import subprocess
 import sys
 import zipfile
 
@@ -68,6 +72,22 @@ def plugin_json(ver: str, name: str, platform_key: str, binary: str) -> str:
     }, ensure_ascii=False, indent=2)
 
 
+def validate_binary(platform: str, src: str) -> None:
+    if platform != 'android':
+        return
+    try:
+        info = subprocess.check_output(
+            ['go', 'version', '-m', src], stderr=subprocess.STDOUT, text=True,
+        )
+    except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+        sys.exit(f'Android 包无法读取 Go 构建信息: {exc}')
+    settings = dict(re.findall(r'^\tbuild\t([^=\n]+)=([^\n]*)$', info, re.MULTILINE))
+    if (settings.get('GOOS'), settings.get('GOARCH'), settings.get('CGO_ENABLED')) != (
+        'android', 'arm64', '1',
+    ) or 'netgo' in re.split(r'[,\s]+', settings.get('-tags', '').strip('"')):
+        sys.exit('Android 包必须使用 GOOS=android GOARCH=arm64 CGO_ENABLED=1 构建，且不能启用 netgo（需要 Android 系统 DNS）')
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--ver', required=True)
@@ -82,6 +102,7 @@ def main():
         sys.exit(f"platform={args.platform} 需要 {spec['bin_arg']} 指定二进制")
     if not os.path.isfile(src):
         sys.exit(f'缺二进制: {src}')
+    validate_binary(args.platform, src)
 
     name = spec['name']
     out_dir = os.path.join(HERE, 'dist')
